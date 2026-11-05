@@ -98,9 +98,22 @@ function _isDuplicate(deviceId, ctrlId, portNum, sensorType, serverTs) {
 // (2020-01-01T00:00Z) is rejected and the caller falls back to arrival time.
 const MIN_VALID_EPOCH_S = 1577836800
 
+// MAX_FUTURE_SKEW_MS catches the opposite failure, found on real units: a
+// main module epoch computed from the SENSOR CONTROLLER's own millis()
+// (a separate, unsynchronized clock domain) instead of the main module's
+// own NTP offset lands the reading hours-to-weeks in the future, and
+// MIN_VALID_EPOCH_S alone does not reject it (2027 is still ">= 2020").
+// A reading can legitimately be far in the PAST (backfilled after an
+// outage — the entire point of this function), so only the future side is
+// bounded. The allowance is generous — minor NTP/CCLK drift and network
+// latency, not a real-time guarantee — so it never fights the backfill path.
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+
 function _resolveEventMs(timestamp) {
   if (typeof timestamp === 'number' && timestamp >= MIN_VALID_EPOCH_S) {
-    return timestamp * 1000
+    const eventMs = timestamp * 1000
+    if (eventMs - Date.now() > MAX_FUTURE_SKEW_MS) return null
+    return eventMs
   }
   return null
 }
