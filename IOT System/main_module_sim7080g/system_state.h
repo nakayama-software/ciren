@@ -64,6 +64,15 @@ extern SemaphoreHandle_t state_mutex;
 extern CtrlInfo _ctrl_info[MAX_CTRL_IDS];
 extern volatile uint8_t _ctrl_info_count;
 
+// True while task_conn_manager is mid-WiFi.begin() in SIM mode (periodic
+// probe, or the no-SIM persistent retry) — WiFi.begin() lets the radio scan
+// freely, which knocks the ESP-NOW fixed channel out of sync until the probe
+// settles and re-pins it. Consumers (e.g. task_node_config) should hold off
+// sending/retrying ESP-NOW packets while this is true instead of burning a
+// retry attempt against a channel that's guaranteed to be wrong.
+// Defined in task_conn_manager.h.
+extern volatile bool g_wifi_probe_active;
+
 // Build topic strings dari device_id yang sudah diset — panggil setelah device_id di-set
 void state_build_topics() {
   snprintf(sys_state.topic_data,   sizeof(sys_state.topic_data),   "ciren/data/%s",   sys_state.device_id);

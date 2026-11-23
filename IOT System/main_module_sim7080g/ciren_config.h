@@ -135,8 +135,8 @@
 
 #define SERVER_HB_TIMEOUT_MS  120000   // consider server offline after 120s no heartbeat (tolerate SIM latency)
 
-#define TWDT_TIMEOUT_MS   30000   // 30s — portal mode needs more headroom for HTTP/SVG operations
-#define WD_CHECK_MS        10000   // must be < TWDT_TIMEOUT_MS
+#define TWDT_TIMEOUT_MS    30000   // 30s — headroom for long blocking ops (WiFi connect, portal HTTP/SVG)
+#define WD_CHECK_MS        5000    // must be < TWDT_TIMEOUT_MS to feed in time
 #define RB_WARN_THRESHOLD  0.8f
 
 #define CTRL_TIMEOUT_MS    30000   // consider controller offline after 30s no packet (matches HB_INTERVAL_MS)

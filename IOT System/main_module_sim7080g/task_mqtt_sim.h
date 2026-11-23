@@ -237,13 +237,33 @@ static bool _smq_pub(const char* topic, const char* payload, int len, uint8_t qo
   _sim_flush();
   _sim_ser.println(cmd);
 
+  // Response capture buffer. Found stuck on a real unit: a flash-replay
+  // batch with several readings failed "OK" detection on EVERY retry for
+  // 3+ days straight (while smaller publishes like heartbeat/status kept
+  // succeeding fine) — the old fixed 64-byte buffer stopped draining
+  // _sim_ser the moment it filled (rpos pinned at capacity), so once the
+  // modem's response — plus any interleaved URC — ran past 64 bytes before
+  // the real "OK" showed up, this function went blind for the rest of the
+  // wait window: the actual "OK" either got dropped by the UART driver's own
+  // ring buffer overflowing (nothing was reading it out anymore) or just sat
+  // unread, and _smq_pub() timed out and reported failure regardless of what
+  // the modem actually did. This is the likely explanation for the
+  // long-unexplained "SMPUB timeout waiting OK" pattern. Fix: never stop
+  // draining the modem — once the window fills, slide it (keep the tail,
+  // where "OK"/"ERROR"/">" actually show up) instead of refusing new bytes.
+  char r[256]; size_t rpos = 0; r[0] = '\0';
+
   // Wait for ">" prompt
   uint32_t t = millis();
-  char r[64]; size_t rpos = 0; r[0] = '\0';
   bool got_prompt = false;
   while (millis() - t < 5000) {
-    while (_sim_ser.available() && rpos < sizeof(r) - 1) {
-      r[rpos++] = (char)_sim_ser.read();
+    while (_sim_ser.available()) {
+      char c = (char)_sim_ser.read();
+      if (rpos >= sizeof(r) - 1) {
+        memmove(r, r + sizeof(r) / 2, sizeof(r) / 2);
+        rpos = sizeof(r) / 2;
+      }
+      r[rpos++] = c;
       r[rpos]   = '\0';
     }
     if (strchr(r, '>')) { got_prompt = true; break; }
@@ -259,8 +279,13 @@ static bool _smq_pub(const char* topic, const char* payload, int len, uint8_t qo
   t = millis();
   rpos = 0; r[0] = '\0';
   while (millis() - t < 10000) {
-    while (_sim_ser.available() && rpos < sizeof(r) - 1) {
-      r[rpos++] = (char)_sim_ser.read();
+    while (_sim_ser.available()) {
+      char c = (char)_sim_ser.read();
+      if (rpos >= sizeof(r) - 1) {
+        memmove(r, r + sizeof(r) / 2, sizeof(r) / 2);
+        rpos = sizeof(r) / 2;
+      }
+      r[rpos++] = c;
       r[rpos]   = '\0';
     }
     if (strstr(r, "OK") || strstr(r, "+SMPUB:")) return true;

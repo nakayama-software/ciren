@@ -191,6 +191,10 @@ void task_node_config(void* param) {
     for (int i = 0; i < MAX_PENDING_ACKS; i++) {
       PendingAckEntry& p = _pending_acks[i];
       if (!p.active) continue;
+      // A WiFi probe is actively scrambling the ESP-NOW channel — any send
+      // right now is guaranteed to fail. Hold the retry clock (don't touch
+      // sent_at_ms/retries) instead of burning a retry attempt against it.
+      if (g_wifi_probe_active) continue;
       if (now - p.sent_at_ms < NODE_CONFIG_ACK_MS) continue;
 
       if (p.retries >= NODE_CONFIG_RETRIES) {

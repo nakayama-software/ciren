@@ -201,8 +201,9 @@ void load_port_configs() {
     char key[8];
     snprintf(key, sizeof(key), "p%d_ms", i + 1);
     uint32_t stored = portPrefs.getUInt(key, 0);
-    // Cap stored value to demo maximum — prevents stale slow intervals from NVS
-    if (stored > 500 && stored != INTERVAL_IMU_MS) {
+    // Reject only corrupted/garbage NVS values — legitimate backend-configured
+    // intervals now go up to 20-30+ min and must survive a reboot.
+    if (stored > 3600000UL) {
       stored = INTERVAL_OTHER_MS;
       portPrefs.putUInt(key, stored);
     }
@@ -485,7 +486,10 @@ void on_data_recv(const uint8_t* mac, const uint8_t* data, int len) {
       uint8_t target_port = pkt.port_num;  // 0 = all ports
       uint32_t new_ms = (uint32_t)pkt.value;
       if (new_ms == 0) new_ms = INTERVAL_OTHER_MS;  // guard
-      if (new_ms > 3600000) new_ms = INTERVAL_OTHER_MS;  // cap: max 1 hour, reject stale/huge values
+      // Cap only against corrupted/garbage packet values — legitimate backend
+      // intervals now go up to 20-30+ min, so 60s (demo-era default) was
+      // silently clobbering every real-world config request.
+      if (new_ms > 3600000UL) new_ms = INTERVAL_OTHER_MS;  // >1h treated as garbage
 
       if (target_port == 0) {
         for (int i = 0; i < PORT_MAX; i++) {

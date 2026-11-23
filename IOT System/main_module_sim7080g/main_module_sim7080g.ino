@@ -182,7 +182,7 @@ void setup()
   };
   esp_task_wdt_init(&wdt_config);
 #else
-  esp_task_wdt_init(TWDT_TIMEOUT_MS / 1000, true); // timeout=30s, panic=true
+  esp_task_wdt_init(TWDT_TIMEOUT_MS / 1000, true); // timeout in seconds, panic=true
 #endif
   esp_task_wdt_add(NULL); // subscribe the setup/loop task
   LOG_INFO("SETUP", "Task Watchdog initialized (%dms timeout, panic on timeout)", TWDT_TIMEOUT_MS);

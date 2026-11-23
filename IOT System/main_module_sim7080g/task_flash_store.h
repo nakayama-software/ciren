@@ -37,6 +37,7 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <esp_task_wdt.h>
 #include "ciren_config.h"
 #include "system_state.h"
 #include "task_logger.h"
@@ -156,17 +157,20 @@ void fb_init() {
 }
 
 // Overflow-write one reading. Caller is responsible for only calling this for
-// FTYPE_DATA / FTYPE_DATA_TYPED — see module header. epoch_s must already be
-// NTP-resolved (state_epoch_s_at(...)), not a raw timestamp_ms.
+// FTYPE_DATA / FTYPE_DATA_TYPED — see module header. epoch_s is normally
+// NTP-resolved (state_epoch_s()), but before this boot's first NTP sync that
+// helper falls back to seconds-since-boot (millis()/1000) — a value that
+// never reaches FB_MIN_VALID_EPOCH_S's magnitude before a 32-bit millis()
+// rolls over (~49.7 days). We used to reject those outright (discarding the
+// reading rather than risk a wrong dashboard timestamp), but that meant a
+// device stuck without NTP for a long stretch (e.g. GPRS/PDP not coming back
+// for days — see task_ntp.h's CCLK-fallback comment) lost every reading
+// taken in that window, even though the main module itself was up the whole
+// time. Storing the placeholder instead and correcting it in
+// fb_backfill_pending() once a real NTP offset exists preserves that data.
 bool fb_write(uint8_t ctrl_id, uint8_t port_num, uint8_t sensor_type,
               float value, uint8_t ftype, uint32_t epoch_s) {
   if (!_fb_ready) return false;
-  if (epoch_s < FB_MIN_VALID_EPOCH_S) {
-    // NTP hasn't synced this boot yet — don't buffer a reading we can't give
-    // a trustworthy replay time to (it would land at the wrong spot on the
-    // dashboard later, same reasoning as the backend's own eventMs guard).
-    return false;
-  }
 
   if (xSemaphoreTake(_fb_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
 
@@ -207,6 +211,18 @@ bool fb_has_backlog() {
 // most one replay batch is ever outstanding at a time (never re-peek the
 // same backlog into a duplicate second PublishItem while the first is still
 // waiting on its publish result).
+//
+// Stops (without including it) at the first record whose epoch_s is still
+// the pre-sync placeholder (< FB_MIN_VALID_EPOCH_S — see fb_write()'s
+// comment) rather than a resolved epoch. Records are written oldest-first,
+// so this is always exactly the oldest not-yet-backfilled record if one
+// exists; everything older was already confirmed or already has a real
+// epoch. This closes the window between "placeholder written" and
+// "fb_backfill_pending() corrects it" (right after this boot's first NTP
+// sync) — without it, a record could get published with a bogus seconds-
+// since-boot timestamp, which the backend rejects (see handler.js's
+// MIN_VALID_EPOCH_S/_resolveEventMs guard) while this ledger would still
+// mark it confirmed on MQTT ack, losing it for good.
 uint8_t fb_peek_batch(FlashRecord *out, uint8_t max_count) {
   if (!_fb_ready) return 0;
   uint8_t n = 0;
@@ -216,7 +232,10 @@ uint8_t fb_peek_batch(FlashRecord *out, uint8_t max_count) {
       uint8_t want = (backlog < max_count) ? (uint8_t)backlog : max_count;
       for (uint8_t i = 0; i < want; i++) {
         uint32_t slot = (_fb_confirmed_idx + i) % FLASH_BUFFER_CAPACITY;
-        if (!_fb_read_record_at(slot, out[i])) break;
+        FlashRecord tmp;
+        if (!_fb_read_record_at(slot, tmp)) break;
+        if (tmp.epoch_s < FB_MIN_VALID_EPOCH_S) break;   // not backfilled yet — pause here
+        out[i] = tmp;
         n++;
       }
       if (n > 0) _fb_outstanding_count = n;
@@ -251,4 +270,37 @@ void fb_release_peek() {
     _fb_outstanding_count = 0;
     xSemaphoreGive(_fb_mutex);
   }
+}
+
+// Call ONCE, right after this boot's FIRST successful NTP sync (see
+// task_ntp.h). Walks the still-unconfirmed backlog and corrects any record
+// fb_write() accepted before a real offset existed — recognised by
+// epoch_s < FB_MIN_VALID_EPOCH_S, i.e. it's still the seconds-since-boot
+// placeholder (see fb_write()'s comment) rather than a resolved epoch.
+// ntp_epoch_offset_ms is the SAME boot's offset (epoch_ms = offset + millis()),
+// so placeholder_s * 1000 is that record's original millis() value and the
+// correction is exactly the formula state_epoch_s() itself uses.
+bool fb_backfill_pending(int64_t ntp_epoch_offset_ms) {
+  if (!_fb_ready) return false;
+  if (xSemaphoreTake(_fb_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
+
+  uint32_t backlog = _fb_write_idx - _fb_confirmed_idx;
+  uint32_t fixed = 0;
+  for (uint32_t i = 0; i < backlog; i++) {
+    uint32_t slot = (_fb_confirmed_idx + i) % FLASH_BUFFER_CAPACITY;
+    FlashRecord rec;
+    if (!_fb_read_record_at(slot, rec)) continue;
+    if (rec.epoch_s < FB_MIN_VALID_EPOCH_S) {
+      rec.epoch_s = (uint32_t)((ntp_epoch_offset_ms + (int64_t)rec.epoch_s * 1000) / 1000);
+      if (_fb_write_record_at(slot, rec)) fixed++;
+    }
+    if ((i & 0x7F) == 0x7F) esp_task_wdt_reset();   // long backlog — feed WDT
+  }
+
+  xSemaphoreGive(_fb_mutex);
+  if (fixed > 0) {
+    Serial.printf("[FB] Backfilled %lu pending record(s) with NTP-corrected epoch\n", (unsigned long)fixed);
+    LOG_INFO("FB", "Backfilled %lu pending record(s) with NTP-corrected epoch", (unsigned long)fixed);
+  }
+  return true;
 }
