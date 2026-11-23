@@ -174,16 +174,16 @@ void setup()
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   esp_task_wdt_config_t wdt_config = {
-      .timeout_ms = 15000,
+      .timeout_ms = TWDT_TIMEOUT_MS,
       .idle_core_mask = 0,
       .trigger_panic = true,
   };
   esp_task_wdt_init(&wdt_config);
 #else
-  esp_task_wdt_init(15, true); // timeout=15s, panic=true
+  esp_task_wdt_init(TWDT_TIMEOUT_MS / 1000, true); // timeout in seconds, panic=true
 #endif
   esp_task_wdt_add(NULL); // subscribe the setup/loop task
-  LOG_INFO("SETUP", "Task Watchdog initialized (15s timeout, panic on timeout)");
+  LOG_INFO("SETUP", "Task Watchdog initialized (%dms timeout, panic on timeout)", TWDT_TIMEOUT_MS);
 
   nc_init();
   esp_task_wdt_reset(); // feed WD after init phases

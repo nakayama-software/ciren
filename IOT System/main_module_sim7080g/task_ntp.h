@@ -88,134 +88,153 @@ static bool _ntp_sync_wifi() {
 // Response: "OK" immediately, then "+CNTP: <code>,<epoch>" as a URC seconds later.
 // Requires sim_at_mutex (shared with task_sim_manager / task_mqtt_sim).
 static bool _ntp_sync_sim() {
-  if (!sys_state.sim_enabled || !sys_state.sim_gprs) return false;
+  if (!sys_state.sim_enabled) return false;
 
-  // Bounded, watchdog-fed wait — a single 15s xSemaphoreTake with zero resets
-  // during it can by itself exactly exhaust the 15s TWDT timeout when
-  // sim_at_mutex is contended (task_sim_manager can hold it 15s+ during modem
-  // bring-up). Same bug class already fixed in task_mqtt_sim.h/_sim_sendAT().
-  bool got_mutex = false;
-  for (uint32_t _mw = 0; _mw < 15000 && !got_mutex; _mw += 1000) {
-    got_mutex = (xSemaphoreTake(sim_at_mutex, pdMS_TO_TICKS(1000)) == pdTRUE);
-    esp_task_wdt_reset();
-  }
-  if (!got_mutex) {
-    LOG_WARN("NTP", "SIM NTP — cannot take AT mutex");
-    return false;
-  }
-  esp_task_wdt_reset();
-
-  // Clear any stale NTP URC result from a previous attempt
-  _ntp_urc_ready = false;
-
-  // Step 1: Configure NTP server.
-  // AT+CNTP second parameter is timezone in units of 15 minutes (quarter-hours).
-  // JST = UTC+9 → 9 * 4 = 36. SIM7080G accepts timezone, NOT port number.
-  #define NTP_TZ_QUARTERS  36
-  char cmd[64];
-  snprintf(cmd, sizeof(cmd), "AT+CNTP=\"%s\",%d", NTP_SERVERS[0], NTP_TZ_QUARTERS);
-  Serial.printf("[NTP] SIM: %s\n", cmd);
-  bool config_ok = _sim_sendAT(cmd, "OK", 5000, true);
-  if (!config_ok) {
-    // Try fallback server
-    snprintf(cmd, sizeof(cmd), "AT+CNTP=\"%s\",%d", NTP_SERVERS[1], NTP_TZ_QUARTERS);
-    Serial.printf("[NTP] SIM: %s\n", cmd);
-    config_ok = _sim_sendAT(cmd, "OK", 5000, true);
-  }
-  if (!config_ok) {
-    xSemaphoreGive(sim_at_mutex);
-    LOG_WARN("NTP", "SIM NTP — CNTP config failed");
-    return false;
-  }
-
-  // Step 2: Start NTP query.
-  // AT+CNTP (without parameters) triggers the actual NTP request.
-  // _sim_sendAT internally calls _sim_flush() which captures any pending +CNTP: URC
-  // from a previous attempt, and reads the "OK" response into _sim_rxbuf.
-  Serial.println("[NTP] SIM: AT+CNTP (start query)");
-  if (!_sim_sendAT("AT+CNTP", "OK", 3000, true)) {
-    xSemaphoreGive(sim_at_mutex);
-    LOG_WARN("NTP", "SIM NTP — AT+CNTP start failed");
-    return false;
-  }
-
-  // Step 3: Check if +CNTP: arrived very quickly (within the _sim_sendAT read window).
-  // _sim_sendAT reads all available Serial2 data into _sim_rxbuf. If the NTP server
-  // responded very fast, +CNTP: could already be in _sim_rxbuf.
-  const char* cntp_rx = strstr(_sim_rxbuf, "+CNTP:");
-  if (cntp_rx) {
-    int code = -1; long epoch = 0;
-    if (sscanf(cntp_rx, "+CNTP: %d,%ld", &code, &epoch) == 2) {
-      if (code == 1 && epoch > 1700000000) {
-        uint32_t ms = millis();
-        int64_t offset_ms = (int64_t)epoch * 1000LL - (int64_t)ms;
-        xSemaphoreTake(state_mutex, portMAX_DELAY);
-        sys_state.ntp_epoch_offset_ms = offset_ms;
-        sys_state.ntp_synced = true;
-        xSemaphoreGive(state_mutex);
-        xSemaphoreGive(sim_at_mutex);
-        Serial.printf("[NTP] SIM sync OK (immediate): epoch=%ld offset_ms=%lld\n", epoch, (long long)offset_ms);
-        LOG_INFO("NTP", "SIM sync OK (immediate): epoch=%ld offset=%lldms", epoch, (long long)offset_ms);
-        return true;
-      }
-      // +CNTP arrived but with error code — log and fail
-      xSemaphoreGive(sim_at_mutex);
-      Serial.printf("[NTP] SIM NTP failed — immediate code=%d epoch=%ld\n", code, epoch);
-      LOG_WARN("NTP", "SIM sync failed — CNTP code=%d epoch=%ld", code, epoch);
-      return false;
+  // CNTP is a real NTP UDP query — it needs an active PDP/data session, so
+  // only attempt it while GPRS is up. On any failure inside this block we
+  // `break` (not `return false`) so control falls through to the CCLK
+  // fallback below instead of giving up — see that section's comment for
+  // why CCLK can succeed even when this whole block is skipped or fails.
+  if (sys_state.sim_gprs) do {
+    // Bounded, watchdog-fed wait — a single 15s xSemaphoreTake with zero resets
+    // during it can by itself exactly exhaust the 15s TWDT timeout when
+    // sim_at_mutex is contended (task_sim_manager can hold it 15s+ during modem
+    // bring-up). Same bug class already fixed in task_mqtt_sim.h/_sim_sendAT().
+    bool got_mutex = false;
+    for (uint32_t _mw = 0; _mw < 15000 && !got_mutex; _mw += 1000) {
+      got_mutex = (xSemaphoreTake(sim_at_mutex, pdMS_TO_TICKS(1000)) == pdTRUE);
+      esp_task_wdt_reset();
     }
-  }
-
-  // Step 4: +CNTP: not yet arrived — release mutex and wait for it via shared variables.
-  // The URC arrives seconds later as an unsolicited response. _smq_drain() in
-  // mqtt_sim_task will capture it and set _ntp_urc_ready. _sim_flush() (called
-  // before AT commands) also captures it as a safety net.
-  xSemaphoreGive(sim_at_mutex);
-  Serial.println("[NTP] SIM: waiting for CNTP URC (mutex released)...");
-  LOG_INFO("NTP", "SIM: AT+CNTP sent, waiting for URC (mutex released)");
-
-  uint32_t t = millis();
-  bool got_cntp = false;
-  int cntp_code = -1;
-  long cntp_epoch = 0;
-
-  // Wait up to 30s for the +CNTP: URC (without holding the mutex).
-  // All Serial2 data goes through _smq_drain() → _smq_process_urcs(),
-  // which detects +CNTP: and sets _ntp_urc_ready. We never read Serial2 directly
-  // to avoid data fragmentation between tasks.
-  while (millis() - t < 30000) {
-    if (_ntp_urc_ready) {
-      cntp_code  = _ntp_urc_code;
-      cntp_epoch = _ntp_urc_epoch;
-      got_cntp   = true;
-      _ntp_urc_ready = false;
-      Serial.println("[NTP] SIM: +CNTP URC captured via mqtt_sim");
-      LOG_INFO("NTP", "SIM: +CNTP URC captured via mqtt_sim");
+    if (!got_mutex) {
+      LOG_WARN("NTP", "SIM NTP — cannot take AT mutex");
       break;
     }
     esp_task_wdt_reset();
-    vTaskDelay(pdMS_TO_TICKS(100));
-  }
 
-  if (got_cntp && cntp_code == 1 && cntp_epoch > 1700000000) {
-    uint32_t ms = millis();
-    int64_t offset_ms = (int64_t)cntp_epoch * 1000LL - (int64_t)ms;
+    // Clear any stale NTP URC result from a previous attempt
+    _ntp_urc_ready = false;
 
-    xSemaphoreTake(state_mutex, portMAX_DELAY);
-    sys_state.ntp_epoch_offset_ms = offset_ms;
-    sys_state.ntp_synced = true;
-    xSemaphoreGive(state_mutex);
+    // Step 1: Configure NTP server.
+    // AT+CNTP second parameter is timezone in units of 15 minutes (quarter-hours).
+    // JST = UTC+9 → 9 * 4 = 36. SIM7080G accepts timezone, NOT port number.
+    #define NTP_TZ_QUARTERS  36
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "AT+CNTP=\"%s\",%d", NTP_SERVERS[0], NTP_TZ_QUARTERS);
+    Serial.printf("[NTP] SIM: %s\n", cmd);
+    bool config_ok = _sim_sendAT(cmd, "OK", 5000, true);
+    if (!config_ok) {
+      // Try fallback server
+      snprintf(cmd, sizeof(cmd), "AT+CNTP=\"%s\",%d", NTP_SERVERS[1], NTP_TZ_QUARTERS);
+      Serial.printf("[NTP] SIM: %s\n", cmd);
+      config_ok = _sim_sendAT(cmd, "OK", 5000, true);
+    }
+    if (!config_ok) {
+      xSemaphoreGive(sim_at_mutex);
+      LOG_WARN("NTP", "SIM NTP — CNTP config failed");
+      break;
+    }
 
-    Serial.printf("[NTP] SIM sync OK: epoch=%ld offset_ms=%lld\n", cntp_epoch, (long long)offset_ms);
-    LOG_INFO("NTP", "SIM sync OK: epoch=%ld offset=%lldms", cntp_epoch, (long long)offset_ms);
-    return true;
-  }
+    // Step 2: Start NTP query.
+    // AT+CNTP (without parameters) triggers the actual NTP request.
+    // _sim_sendAT internally calls _sim_flush() which captures any pending +CNTP: URC
+    // from a previous attempt, and reads the "OK" response into _sim_rxbuf.
+    Serial.println("[NTP] SIM: AT+CNTP (start query)");
+    if (!_sim_sendAT("AT+CNTP", "OK", 3000, true)) {
+      xSemaphoreGive(sim_at_mutex);
+      LOG_WARN("NTP", "SIM NTP — AT+CNTP start failed");
+      break;
+    }
 
-  // CNTP failed — try AT+CCLK as fallback (network-synced modem clock)
-  // AT+CCLK returns the modem's RTC time, which is set from the network
-  // during registration. Less accurate than NTP but reliable on Cat-M.
-  Serial.println("[NTP] SIM: CNTP failed, trying AT+CCLK fallback");
-  LOG_INFO("NTP", "SIM: CNTP failed, trying AT+CCLK fallback");
+    // Step 3: Check if +CNTP: arrived very quickly (within the _sim_sendAT read window).
+    // _sim_sendAT reads all available Serial2 data into _sim_rxbuf. If the NTP server
+    // responded very fast, +CNTP: could already be in _sim_rxbuf.
+    const char* cntp_rx = strstr(_sim_rxbuf, "+CNTP:");
+    if (cntp_rx) {
+      int code = -1; long epoch = 0;
+      if (sscanf(cntp_rx, "+CNTP: %d,%ld", &code, &epoch) == 2) {
+        if (code == 1 && epoch > 1700000000) {
+          uint32_t ms = millis();
+          int64_t offset_ms = (int64_t)epoch * 1000LL - (int64_t)ms;
+          xSemaphoreTake(state_mutex, portMAX_DELAY);
+          sys_state.ntp_epoch_offset_ms = offset_ms;
+          sys_state.ntp_synced = true;
+          xSemaphoreGive(state_mutex);
+          xSemaphoreGive(sim_at_mutex);
+          Serial.printf("[NTP] SIM sync OK (immediate): epoch=%ld offset_ms=%lld\n", epoch, (long long)offset_ms);
+          LOG_INFO("NTP", "SIM sync OK (immediate): epoch=%ld offset=%lldms", epoch, (long long)offset_ms);
+          return true;
+        }
+        // +CNTP arrived but with error code — log and fall through to CCLK
+        xSemaphoreGive(sim_at_mutex);
+        Serial.printf("[NTP] SIM NTP failed — immediate code=%d epoch=%ld\n", code, epoch);
+        LOG_WARN("NTP", "SIM sync failed — CNTP code=%d epoch=%ld", code, epoch);
+        break;
+      }
+    }
+
+    // Step 4: +CNTP: not yet arrived — release mutex and wait for it via shared variables.
+    // The URC arrives seconds later as an unsolicited response. _smq_drain() in
+    // mqtt_sim_task will capture it and set _ntp_urc_ready. _sim_flush() (called
+    // before AT commands) also captures it as a safety net.
+    xSemaphoreGive(sim_at_mutex);
+    Serial.println("[NTP] SIM: waiting for CNTP URC (mutex released)...");
+    LOG_INFO("NTP", "SIM: AT+CNTP sent, waiting for URC (mutex released)");
+
+    uint32_t t = millis();
+    bool got_cntp = false;
+    int cntp_code = -1;
+    long cntp_epoch = 0;
+
+    // Wait up to 30s for the +CNTP: URC (without holding the mutex).
+    // All Serial2 data goes through _smq_drain() → _smq_process_urcs(),
+    // which detects +CNTP: and sets _ntp_urc_ready. We never read Serial2 directly
+    // to avoid data fragmentation between tasks.
+    while (millis() - t < 30000) {
+      if (_ntp_urc_ready) {
+        cntp_code  = _ntp_urc_code;
+        cntp_epoch = _ntp_urc_epoch;
+        got_cntp   = true;
+        _ntp_urc_ready = false;
+        Serial.println("[NTP] SIM: +CNTP URC captured via mqtt_sim");
+        LOG_INFO("NTP", "SIM: +CNTP URC captured via mqtt_sim");
+        break;
+      }
+      esp_task_wdt_reset();
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    if (got_cntp && cntp_code == 1 && cntp_epoch > 1700000000) {
+      uint32_t ms = millis();
+      int64_t offset_ms = (int64_t)cntp_epoch * 1000LL - (int64_t)ms;
+
+      xSemaphoreTake(state_mutex, portMAX_DELAY);
+      sys_state.ntp_epoch_offset_ms = offset_ms;
+      sys_state.ntp_synced = true;
+      xSemaphoreGive(state_mutex);
+
+      Serial.printf("[NTP] SIM sync OK: epoch=%ld offset_ms=%lld\n", cntp_epoch, (long long)offset_ms);
+      LOG_INFO("NTP", "SIM sync OK: epoch=%ld offset=%lldms", cntp_epoch, (long long)offset_ms);
+      return true;
+    }
+    // CNTP didn't pan out — fall through to the CCLK fallback below.
+  } while (0);
+
+  // ── AT+CCLK fallback ──────────────────────────────────────────────────────
+  // The modem's RTC, set from the cellular network during REGISTRATION — not
+  // from the PDP/data session. Reachable even while GPRS/PDP is stuck down
+  // (e.g. task_sim_manager still retrying PDP activation in the background),
+  // as long as the modem is registered and answering AT commands, so this
+  // path is deliberately NOT gated on sys_state.sim_gprs like CNTP above.
+  //
+  // Fix for an observed multi-day stretch (MM-17BCDC, Nov 13-16) where the
+  // device stayed up but GPRS didn't recover for a long time: the old code
+  // gated this whole function on sim_gprs, so CCLK — which doesn't need
+  // GPRS at all — never even got a chance to run, leaving the device
+  // without a trustworthy epoch for the entire stretch. See fb_write()'s
+  // pending-record handling in task_flash_store.h for the other half of
+  // this fix (readings taken before any sync are no longer discarded).
+  Serial.println("[NTP] SIM: trying AT+CCLK");
+  LOG_INFO("NTP", "SIM: trying AT+CCLK");
 
   bool got_cclk_mutex = false;
   for (uint32_t _mw = 0; _mw < 5000 && !got_cclk_mutex; _mw += 1000) {
@@ -328,6 +347,17 @@ void task_ntp(void* param) {
     }
 
     if (ok) {
+      // On the FIRST sync this boot, any readings already sitting in the
+      // flash ledger carry a placeholder epoch (seconds-since-boot, from
+      // state_epoch_s()'s pre-sync fallback — see fb_write()'s comment in
+      // task_flash_store.h). Correct them now that a real offset exists,
+      // before anything tries to replay/publish them.
+      if (!initial_sync_done) {
+        xSemaphoreTake(state_mutex, portMAX_DELAY);
+        int64_t offset_ms = sys_state.ntp_epoch_offset_ms;
+        xSemaphoreGive(state_mutex);
+        fb_backfill_pending(offset_ms);
+      }
       initial_sync_done = true;
       last_sync_ms = now;
     } else {

@@ -27,6 +27,9 @@ Caddyfile
 # PM2 logs
 logs/
 
+# Database backups (local only, not for git)
+backups/
+
 # Claude Code
 .claude
 CLAUDE.md

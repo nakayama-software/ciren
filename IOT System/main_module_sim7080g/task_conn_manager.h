@@ -15,6 +15,10 @@ static bool        _mqtt_started  = false;
 // ── WiFi retry backoff state (used when SIM disabled + WiFi down) ──────────
 static uint32_t _wifi_retry_delay_ms = WIFI_RETRY_MIN_MS;
 
+// See system_state.h for the contract — true while a WiFi.begin() probe is
+// disrupting the ESP-NOW fixed channel (SIM mode only).
+volatile bool g_wifi_probe_active = false;
+
 void conn_manager_init(const char* ssid, const char* password, const char* mqtt_host) {
   _wifi_ssid     = ssid;
   _wifi_password = password;
@@ -33,6 +37,7 @@ static bool wifi_connect() {
       return false;
     }
     vTaskDelay(pdMS_TO_TICKS(200));
+    esp_task_wdt_reset();   // this loop can run up to WIFI_TIMEOUT_MS — must feed WD
     attempt++;
   }
   // Disable WiFi power save — mencegah dropout ESP-NOW saat WiFi aktif
@@ -185,11 +190,22 @@ void task_conn_manager(void* param) {
           WiFi.mode(WIFI_STA);
           esp_wifi_set_channel(ESPNOW_FIXED_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
-          // Try to connect
-          if (wifi_connect()) {
+          // Try to connect — flag it so node_config holds off retrying against
+          // a channel we know is about to go wrong for the duration of this call.
+          g_wifi_probe_active = true;
+          bool got_wifi = wifi_connect();
+          if (got_wifi) {
+            g_wifi_probe_active = false;
             // Successfully reconnected — resume normal operation
             _switch_to_wifi();
           } else {
+            // Re-pin immediately instead of leaving the channel wrong until
+            // the next retry cycle's pre-pin (which can be up to
+            // WIFI_RETRY_MAX_MS away).
+            WiFi.disconnect(false);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_wifi_set_channel(ESPNOW_FIXED_CHANNEL, WIFI_SECOND_CHAN_NONE);
+            g_wifi_probe_active = false;
             // Double backoff for next attempt (cap at max)
             _wifi_retry_delay_ms *= 2;
             if (_wifi_retry_delay_ms > WIFI_RETRY_MAX_MS) _wifi_retry_delay_ms = WIFI_RETRY_MAX_MS;
@@ -203,7 +219,11 @@ void task_conn_manager(void* param) {
         if (_wifi_ssid && strlen(_wifi_ssid) > 0) {
           Serial.println("[ConnMgr] SIM mode — probing WiFi...");
           LOG_INFO("ConnMgr", "SIM mode — probing WiFi...");
+          // Flag it so node_config holds off retrying against a channel
+          // we know is about to go wrong for the duration of this probe.
+          g_wifi_probe_active = true;
           if (wifi_connect()) {
+            g_wifi_probe_active = false;
             _switch_to_wifi();
           } else {
             Serial.println("[ConnMgr] WiFi still unavailable");
@@ -214,6 +234,7 @@ void task_conn_manager(void* param) {
             vTaskDelay(pdMS_TO_TICKS(100));
             esp_wifi_set_channel(ESPNOW_FIXED_CHANNEL, WIFI_SECOND_CHAN_NONE);
             Serial.printf("[ConnMgr] ESP-NOW channel re-pinned to %d\n", ESPNOW_FIXED_CHANNEL);
+            g_wifi_probe_active = false;
           }
         }
       }
