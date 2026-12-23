@@ -192,6 +192,12 @@ function initMQTT() {
     clean: true,
     reconnectPeriod: 3000,
     connectTimeout: 5000,
+    // Optional on purpose: only set once the broker's allow_anonymous is
+    // turned off (see backend/mosquitto.conf) AND every device's firmware
+    // has been updated to publish with the same credentials — flipping the
+    // broker side first, alone, would cut off all field devices.
+    ...(process.env.MQTT_USERNAME ? { username: process.env.MQTT_USERNAME } : {}),
+    ...(process.env.MQTT_PASSWORD ? { password: process.env.MQTT_PASSWORD } : {}),
   })
 
   client.on('connect', () => {

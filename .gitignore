@@ -17,6 +17,8 @@ IOT System/sensor_controller_Hardcode_MAC/
 **/.env
 **/.env.production
 **/.env.local
+.config
+dev.config
 
 Caddyfile
 
@@ -34,7 +36,6 @@ backups/
 .claude
 CLAUDE.md
 config/
-dev.config
 temporary files/
 
 # Project documents (local only)

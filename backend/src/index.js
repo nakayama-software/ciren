@@ -4,6 +4,22 @@ const express  = require('express')
 const cors     = require('cors')
 const mongoose = require('mongoose')
 
+// ─── Secret validation ────────────────────────────
+// Refuse to boot in production with a missing or known-placeholder JWT secret —
+// a weak/default signing key lets anyone forge a valid auth token.
+const WEAK_JWT_SECRETS = new Set(['ciren-secret-key', 'ciren--prod-secret-change-me'])
+if (!process.env.JWT_SECRET || WEAK_JWT_SECRETS.has(process.env.JWT_SECRET)) {
+  const msg = 'JWT_SECRET is missing or using a known placeholder value — set a real random secret in .config.'
+  if (process.env.NODE_ENV === 'production') {
+    console.error(`[FATAL] ${msg}`)
+    process.exit(1)
+  }
+  console.warn(`[WARN] ${msg} (continuing — not production)`)
+}
+if (!process.env.REGISTER_SECRET) {
+  console.warn('[WARN] REGISTER_SECRET is not set — POST /api/auth/register will refuse all signups until it is.')
+}
+
 const { initWS }    = require('./websocket/ws')
 const { initMQTT }  = require('./mqtt/handler')
 const apiRoutes     = require('./api/routes')
